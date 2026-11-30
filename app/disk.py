@@ -60,3 +60,25 @@ class DiskImage:
                 written += os.pwrite(self._fd, data[written:], offset + written)
             if self.fsync:
                 os.fsync(self._fd)
+
+    def write_blocks(self, first_index: int, payload: bytes) -> None:
+        """Write consecutive whole blocks in one fsync.
+
+        ``payload`` must be a whole number of blocks.  Used by the in-range
+        copy, where the durability barrier is the SQLite commit that follows;
+        one fsync for the range is enough because a copy that does not commit
+        is reverted from the intent's pre-image at startup.
+        """
+
+        if not payload or len(payload) % self.block_size:
+            raise ValueError(
+                f"payload must be a positive multiple of {self.block_size} bytes"
+            )
+        offset = self._offset(first_index)
+        with self._lock:
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                written += os.pwrite(self._fd, view[written:], offset + written)
+            if self.fsync:
+                os.fsync(self._fd)

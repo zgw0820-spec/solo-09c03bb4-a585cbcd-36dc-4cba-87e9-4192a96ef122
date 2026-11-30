@@ -160,3 +160,76 @@ def test_faults_disabled_returns_error(tmp_path):
         r = client.post("/v1/faults", json={"offline": True})
         assert r.status_code == 400
         assert r.json()["error"] == "RestorationError"
+
+
+def test_copy_overlap_over_http(tmp_path):
+    with TestClient(_app(tmp_path, 8)) as client:
+        # Fill everything from the backup, then copy a range onto itself+1.
+        client.post("/v1/disk/backfill/start")
+        deadline = time.time() + 5
+        while time.time() < deadline and client.get("/v1/disk/backfill").json()["active"]:
+            time.sleep(0.01)
+        before = [client.get(f"/v1/disk/blocks/{b}").content for b in (1, 2, 3)]
+
+        r = client.post("/v1/disk/copy", json={"src_block": 1, "dst_block": 2, "count": 3})
+        assert r.status_code == 200, r.text
+        assert r.json() == {
+            "source_block": 1,
+            "target_block": 2,
+            "count": 3,
+            "copied_bytes": 3 * BLOCK,
+            "source_blocks": [1, 3],
+            "target_blocks": [2, 4],
+        }
+        after = [client.get(f"/v1/disk/blocks/{b}").content for b in (1, 2, 3, 4)]
+        assert after == [before[0], before[0], before[1], before[2]]
+        assert all(
+            client.get(f"/v1/disk/blocks/{b}").headers["x-block-source"] == "disk"
+            for b in (2, 3, 4)
+        )
+
+
+def test_copy_missing_source_blocks_http(tmp_path):
+    with TestClient(_app(tmp_path, 8)) as client:
+        # Block 0 lands; blocks 1..3 do not.  The target blocks are landed so
+        # we can prove they are untouched.
+        assert client.put("/v1/disk/blocks/0", content=b"A" * BLOCK).status_code == 200
+        for b in (5, 6):
+            assert client.put(f"/v1/disk/blocks/{b}", content=b"T" * BLOCK).status_code == 200
+
+        r = client.post("/v1/disk/copy", json={"src_block": 0, "dst_block": 5, "count": 3})
+        assert r.status_code == 409
+        body = r.json()
+        assert body["error"] == "CopySourceNotLanded"
+        assert body["missing_blocks"] == [1, 2]
+        assert "1, 2" in body["detail"]
+
+        assert client.get("/v1/disk/blocks/5").content == b"T" * BLOCK
+        assert client.get("/v1/disk/blocks/6").content == b"T" * BLOCK
+
+
+def test_copy_validation_http(tmp_path):
+    with TestClient(_app(tmp_path, 8)) as client:
+        base = {"src_block": 0, "dst_block": 1, "count": 1}
+        assert client.post("/v1/disk/copy", json={**base, "count": 0}).status_code == 422
+        assert client.post("/v1/disk/copy", json={**base, "count": 33}).status_code == 422
+        assert client.post("/v1/disk/copy", json={**base, "src_block": -1}).status_code == 422
+        # Ranges running off the disk are 416, not a pydantic error.
+        r = client.post("/v1/disk/copy", json={**base, "src_block": 6, "count": 3})
+        assert r.status_code == 416
+        r = client.post("/v1/disk/copy", json={**base, "dst_block": 7, "count": 2})
+        assert r.status_code == 416
+
+
+def test_copy_commits_and_survives_restart_http(tmp_path):
+    app = _app(tmp_path, 8)
+    with TestClient(app) as client:
+        client.put("/v1/disk/blocks/0", content=b"N" * BLOCK)
+        client.put("/v1/disk/blocks/1", content=b"N" * BLOCK)
+        r = client.post("/v1/disk/copy", json={"src_block": 0, "dst_block": 6, "count": 2})
+        assert r.status_code == 200, r.text
+        assert client.get("/v1/disk/blocks/6/meta").json()["record"]["source"] == "copy"
+    # A new app instance over the same state dir keeps the committed copy.
+    with TestClient(_app(tmp_path, 8)) as client:
+        assert client.get("/v1/disk/blocks/6").content == b"N" * BLOCK
+        assert client.get("/v1/disk/blocks/7").content == b"N" * BLOCK

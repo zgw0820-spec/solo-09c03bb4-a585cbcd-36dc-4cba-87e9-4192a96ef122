@@ -15,12 +15,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .config import BLOCK_SIZE
-from .engine import RestoreEngine
+from .engine import MAX_COPY_BLOCKS, RestoreEngine
 from .errors import (
     BackupUnavailable,
     BackfillAlreadyRunning,
     BackfillNotRunning,
     BlockOutOfRange,
+    CopySourceNotLanded,
     RestorationError,
 )
 
@@ -36,6 +37,25 @@ class BlockWriteResult(BaseModel):
     written_bytes: int
     landed: bool = True
     source: str = "write"
+
+
+class CopyRequest(BaseModel):
+    src_block: int = Field(ge=0, description="First source block.")
+    dst_block: int = Field(ge=0, description="First destination block.")
+    count: int = Field(
+        ge=1,
+        le=MAX_COPY_BLOCKS,
+        description=f"Number of whole 4 KiB blocks to copy (1..{MAX_COPY_BLOCKS}).",
+    )
+
+
+class CopyResult(BaseModel):
+    source_block: int
+    target_block: int
+    count: int
+    copied_bytes: int
+    source_blocks: list[int]
+    target_blocks: list[int]
 
 
 class FaultsRequest(BaseModel):
@@ -143,6 +163,27 @@ def block_meta(block_id: int, request: Request) -> dict:
     return _engine(request).block_meta(block_id)
 
 
+# -- in-range copy -------------------------------------------------------
+@router.post(
+    "/disk/copy",
+    summary="Copy whole blocks inside the restore disk",
+    response_model=CopyResult,
+    responses={
+        400: {"description": "Invalid range or more than 32 blocks."},
+        409: {"description": "A source block has not landed yet; target untouched."},
+        416: {"description": "Source or target range is outside the disk."},
+    },
+)
+def copy_range(request: Request, payload: CopyRequest) -> CopyResult:
+    # Synchronous: the copy may fsync and must not run on the event loop.
+    # The engine's stripe locks make overlapping client writes wait for the
+    # whole copy rather than interleave with it.
+    result = _engine(request).copy_range(
+        payload.src_block, payload.dst_block, payload.count
+    )
+    return CopyResult(**result)
+
+
 # -- backfill control ----------------------------------------------------
 @router.post("/disk/backfill/start", summary="Start background backfill of missing blocks")
 def start_backfill(request: Request, restart: bool = Query(default=False)) -> dict:
@@ -182,6 +223,7 @@ def install_error_handlers(app) -> None:
         (BackupUnavailable, 503),
         (BackfillAlreadyRunning, 409),
         (BackfillNotRunning, 409),
+        (CopySourceNotLanded, 409),
         (ConfigurationError, 500),
     ]
 
@@ -191,10 +233,10 @@ def install_error_handlers(app) -> None:
             if isinstance(exc, exc_type):
                 status = code
                 break
-        return JSONResponse(
-            status_code=status,
-            content={"error": type(exc).__name__, "detail": str(exc)},
-        )
+        content = {"error": type(exc).__name__, "detail": str(exc)}
+        if isinstance(exc, CopySourceNotLanded):
+            content["missing_blocks"] = exc.missing_blocks
+        return JSONResponse(status_code=status, content=content)
 
     app.add_exception_handler(RestorationError, handler)
 

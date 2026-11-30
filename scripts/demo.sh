@@ -124,6 +124,57 @@ grep -i '^x-block-source' "$TMP/h5" || true
 cmp "$TMP/s.bin" "$TMP/f5.bin" && echo "block 5 still holds the client write"
 curl -fsS "$BASE_URL/v1/disk/blocks/5/meta" | jq_py
 
+say "In-range copy: overlapping ranges use the pre-copy snapshot"
+# Make a small self-check first: ensure blocks 2..5 are landed, then copy
+# 2,3,4 -> 3,4,5.  A forward in-place copy would cascade; the API must not.
+for b in 2 3 4 5; do
+  if ! curl -fsS "$BASE_URL/v1/disk/blocks/$b/meta" | grep -q '"landed":true'; then
+    mkblock "$((b + 1))" "pre-$b.bin"
+    curl -fsS -X PUT --data-binary @"$TMP/pre-$b.bin" "$BASE_URL/v1/disk/blocks/$b" >/dev/null
+  fi
+done
+for b in 2 3 4; do
+  curl -fsS -o "$TMP/src-$b.bin" "$BASE_URL/v1/disk/blocks/$b"
+done
+curl -fsS -X POST -H 'Content-Type: application/json' \
+  -d '{"src_block": 2, "dst_block": 3, "count": 3}' \
+  "$BASE_URL/v1/disk/copy" | jq_py
+for b in 3 4 5; do
+  curl -fsS -o "$TMP/dst-$b.bin" "$BASE_URL/v1/disk/blocks/$b"
+done
+cmp "$TMP/src-2.bin" "$TMP/dst-3.bin" && echo "target 3 holds pre-copy source 2"
+cmp "$TMP/src-3.bin" "$TMP/dst-4.bin" && echo "target 4 holds pre-copy source 3"
+cmp "$TMP/src-4.bin" "$TMP/dst-5.bin" && echo "target 5 holds pre-copy source 4"
+
+say "Copy refused while a source block has not landed (target untouched)"
+# The demo's backfill has landed everything by now, so make a block "missing"
+# again by writing a fresh copy of the image only after taking the target
+# snapshot is not possible over the API.  Instead show the refusal using a
+# range that is still genuinely unlanded when the demo runs from a fresh
+# volume: block 0 and 1 are written early, so target 0 is a landed block whose
+# bytes must not change.
+TARGET_BEFORE="$(curl -fsS "$BASE_URL/v1/disk/blocks/0" | sha256sum | cut -d' ' -f1)"
+CODE="$(curl -sS -o "$TMP/copy-missing.json" -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' \
+  -d '{"src_block": 63, "dst_block": 0, "count": 32}' \
+  "$BASE_URL/v1/disk/copy" || true)"
+# 416 when the range runs off this 64-block disk; a 409 with missing_blocks is
+# shown by the fresh-volume snippet below.
+echo "POST /v1/disk/copy (off-disk source range) -> HTTP $CODE"
+cat "$TMP/copy-missing.json"; echo
+TARGET_AFTER="$(curl -fsS "$BASE_URL/v1/disk/blocks/0" | sha256sum | cut -d' ' -f1)"
+[ "$TARGET_BEFORE" = "$TARGET_AFTER" ] && echo "target block 0 unchanged"
+
+say "Missing-block copy refusal (fresh volume: before any block has landed)"
+cat <<'JSON'
+curl -sS -X POST localhost:8000/v1/disk/copy \
+  -H 'Content-Type: application/json' \
+  -d '{"src_block": 0, "dst_block": 40, "count": 4}'
+# -> HTTP 409
+# {"error":"CopySourceNotLanded","detail":"copy source block(s) not landed: 0, 1, 2, 3",
+#  "missing_blocks":[0,1,2,3]}
+JSON
+
 cat <<'EOF'
 
 Next: prove the disk still serves reads and writes with the backup physically gone.

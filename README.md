@@ -30,17 +30,18 @@ or intermittently unavailable, but clients need to use the new disk immediately.
 app/
   main.py      FastAPI app + lifespan (engine created/closed once)
   api.py       HTTP routes, request validation, error mapping
-  engine.py    block read/write rules, striping, backfill worker, claims
+  engine.py    block read/write rules, in-range copy, striping, backfill worker, claims
   disk.py      fixed-size RAW disk, positioned read/write, optional fsync
   backup.py    read-only backup access, availability probe, fault injection
-  store.py     SQLite schema and landed-block operations
+  store.py     SQLite schema, landed-block operations, copy intent/recovery
   config.py    environment settings
   seed.py      deterministic backup image generator for demos
 tests/
   test_engine.py   geometry, persistence, offline backup, resume, restart
   test_races.py    slow read vs. write, late-arrival discard, stress
+  test_copy.py     in-range copy: missing source, overlap, concurrency, crash
   test_api.py      HTTP contract, status codes, error payloads
-scripts/demo.sh    end-to-end demo (slow read + backup offline)
+scripts/demo.sh    end-to-end demo (copy, slow read, backup offline)
 ```
 
 ## Run with Docker Compose
@@ -93,12 +94,71 @@ All paths are under `/v1`. Interactive docs: `http://localhost:8000/docs`.
 | GET | `/disk/blocks/{id}` | Read one 4096-byte block. Headers: `X-Block-Source: disk\|backup`. 503 if not landed and backup unavailable; 416 if out of range. |
 | PUT | `/disk/blocks/{id}` | Write one 4096-byte block. Optional `?offset=` must match `id * 4096`. Returns `{"block", "written_bytes", "landed", "source"}`. |
 | GET | `/disk/blocks/{id}/meta` | Landing diagnostics: `landed`, generation, source, timestamp. |
+| POST | `/disk/copy` | Copy 1–32 whole blocks inside the disk. Body `{"src_block", "dst_block", "count"}`. 409 + `missing_blocks` if any source block has not landed (target untouched); 416 if a range runs off the disk. |
 | POST | `/disk/backfill/start` | Start the background fill. 409 if already running. |
 | GET | `/disk/backfill` | Progress: state, current block, inflight blocks, counts, ratio. |
 | POST | `/disk/backfill/stop` | Request cancellation. 409 if not running. |
 | GET/POST | `/faults` | Demo-only fault injection. POST requires `ENABLE_FAULTS=true`. |
 
 Error responses are JSON: `{"error": "<ClassName>", "detail": "..."}`.
+
+### In-range copy
+
+`POST /v1/disk/copy` copies whole 4 KiB blocks **inside** the restore disk
+(for example, moving a boot record before re-partitioning). It does not read
+the backup and does not accept a byte range: the unit is the block.
+
+```bash
+# Copy blocks 2,3,4 to blocks 3,4,5 (ranges overlap on purpose).
+curl -sS -X POST localhost:8000/v1/disk/copy \
+  -H 'Content-Type: application/json' \
+  -d '{"src_block": 2, "dst_block": 3, "count": 3}'
+```
+
+```json
+{"source_block":2,"target_block":3,"count":3,"copied_bytes":12288,
+ "source_blocks":[2,4],"target_blocks":[3,5]}
+```
+
+Semantics:
+
+* `count` is 1–32 blocks; a larger request is rejected with HTTP 422. A range
+  outside the disk is 416.
+* **Source must be landed.** If any source block has not landed (its bytes
+  would otherwise come from the backup), the whole copy is refused with HTTP
+  409 and the missing block numbers, and the target is left byte-for-byte
+  unchanged. Wait for the backfill (or write the blocks) and retry.
+* **Overlap uses a snapshot.** All source bytes are read before any target
+  byte is written, so every target block receives the source range as it was
+  at one instant — `src=2,dst=3` does not cascade.
+* **Writes cannot interleave.** The copy holds the stripe locks of every
+  source *and* target block until it commits. A `PUT` that overlaps either
+  range waits and then runs strictly before or strictly after the whole copy.
+  Blocks outside both ranges are unaffected.
+* **Backfill cannot clobber.** The copy invalidates in-flight claims for the
+  target blocks; a late backup read re-checks under the target's stripe lock
+  and is discarded, exactly like the write-vs-backfill race.
+* **Atomic commit.** The target bytes are written, then the landed rows and the
+  removal of the copy intent are committed in a single SQLite transaction.
+  Once the call returns 200, a restart reads the new bytes from the disk.
+* **Crash safety.** The intent is persisted, with a pre-image of the target
+  blocks that were landed, *before* the first target byte. If the process dies
+  before the commit, the next start rewrites those blocks from the pre-image
+  and drops the intent, so an uncommitted copy is fully reverted; a committed
+  one is untouched. (If the target block was never landed, the backup is still
+  authoritative and the block is left as it was.)
+
+Example refusal against a fresh volume whose blocks have not been filled yet:
+
+```bash
+curl -sS -i -X POST localhost:8000/v1/disk/copy \
+  -H 'Content-Type: application/json' \
+  -d '{"src_block": 0, "dst_block": 40, "count": 4}'
+# HTTP/1.1 409 Conflict
+# {"error":"CopySourceNotLanded",
+#  "detail":"copy source block(s) not landed: 0, 1, 2, 3",
+#  "missing_blocks":[0,1,2,3]}
+```
 
 ### Demo: slow backup read vs. competing write
 
@@ -166,7 +226,8 @@ serving mixed geometry. Lengths must be multiples of 4096.
   `ftruncate`, so unwritten regions read as zeroes. A block only counts as
   landed when a write or backfill stored it *and* SQLite recorded it. This is
   what makes "a write of zeroes is still a write" true and what lets a restart
-  know exactly what is safe to use without the backup.
+  know exactly what is safe to use without the backup. It is also why the copy
+  refuses a non-landed source rather than copying zeroes.
 * **Stripe locks, not one global lock.** 1024 per-block stripe locks let
   unrelated blocks proceed concurrently. The expensive backup read happens
   outside all of them. The state lock only guards the small in-memory claim map
@@ -180,20 +241,30 @@ serving mixed geometry. Lengths must be multiples of 4096.
   never writable through this process.
 * **SQLite durability before acknowledging.** `mark_landed` runs in autocommit
   with `synchronous=FULL` inside the stripe lock, so a successful POST/GET
-  reflects a durable record.
+  reflects a durable record. The in-range copy is the one multi-block unit: its
+  landed rows and the removal of its intent share one `BEGIN IMMEDIATE`
+  transaction, and the intent (with a pre-image of the previously landed
+  target blocks) is itself committed before the first target byte is written.
+  A leftover intent at startup therefore means "this copy did not commit", and
+  the next start reverts the target range.
 
 ## Tests
 
 ```bash
-python3 -m pytest -q          # 28 tests
+python3 -m pytest -q          # 47 tests
 ```
 
 `requirements-dev.txt` pins the versions used for the run (`pytest`, `httpx`).
 Coverage: block-size validation, zero-write landing, persistence across
 restart, backup missing/short, backfill completion and pause/resume, restart
 resume, fully-landed-without-backup, the slow-read/write race (timed), the
-stress race, shutdown during a slow read, and the HTTP contract
-(200/400/409/416/503).
+stress race, shutdown during a slow read, the HTTP contract
+(200/400/409/416/503), and the in-range copy (missing source → 409 with
+`missing_blocks`, target unchanged; forward and backward overlap; a concurrent
+overlapping write waits for the copy; a late backfill read is discarded;
+concurrent copies are serialised and never tear a block; committed copy
+survives restart; an uncommitted copy is reverted at restart; a failed commit
+reverts immediately).
 
 ## Known limitations
 
@@ -205,7 +276,12 @@ stress race, shutdown during a slow read, and the HTTP contract
   up a healthy backup but make the write-vs-backfill interleaving harder to
   reason about; the current design favours the clear guarantee.
 * Writes update the whole block only. There is no read-modify-write partial
-  block API by design.
+  block API by design. The copy is also whole-block only and in-range (source
+  and target on the same disk); it never reads the backup.
+* The copy is serialised against other copies by one in-process lock. Two
+  processes sharing the same SQLite file would serialise their SQLite commit
+  but not their disk writes; the intent check would then refuse the second
+  copy rather than corrupt it.
 * No authentication or TLS; this is an internal single-disk service.
 * fsync is per block, which is correct but slow for bulk writes.
 * `GET /disk` counts rows in `blocks` on every call; fine for modest disks, but

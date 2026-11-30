@@ -14,6 +14,31 @@ A backfill of block *b* consists of three steps:
 A client write takes *b*'s stripe lock, writes to the disk image, records the
 block in SQLite and then invalidates any pending backfill claim for *b*.  It
 never waits for a backup read, so writes always beat a slow backfill.
+
+In-range copy
+-------------
+``copy_range`` copies *k* whole blocks from a source range to a destination
+range inside the same restore disk.  It is **not** a block API and it does not
+touch the backup: the source must already be landed, otherwise the copy is
+refused with the missing block numbers and the target is left untouched
+(``CopySourceNotLanded``).
+
+All stripe locks of both ranges are taken in ascending order, the source is
+validated and snapshotted in memory, and they are held until the copy commits
+or reverts.  That gives the three guarantees:
+
+* a client write overlapping the source or destination waits and happens
+  strictly before or strictly after the whole copy;
+* even when the ranges overlap, every destination block receives the source
+  bytes as they were at the snapshot instant;
+* no in-flight backfill can clobber the copied blocks (it re-checks its claim
+  under the destination stripe lock, and the copy invalidated the claims).
+
+The destination is committed as one unit: a copy-intent row is persisted,
+the target blocks are written, and the landed rows are recorded and the
+intent removed in a single SQLite transaction.  A crash before that commit
+leaves an intent behind, and startup reverts the target range from the
+pre-image carried in the intent.
 """
 
 from __future__ import annotations
@@ -35,6 +60,7 @@ from .errors import (
     BackupUnavailable,
     BlockOutOfRange,
     ConfigurationError,
+    CopySourceNotLanded,
     RestorationError,
 )
 from .store import StateStore
@@ -45,6 +71,8 @@ _STRIPES = 1024
 _BACKFILL_BATCH = 256
 # How long close() waits for the backfill worker / in-flight block I/O.
 CANCEL_JOIN_SECONDS = 2.0
+# Maximum number of 4 KiB blocks in one copy request.
+MAX_COPY_BLOCKS = 32
 
 
 def _utcnow() -> str:
@@ -139,6 +167,38 @@ class RestoreEngine:
         # close() can drain it before releasing resources.
         self._io_cond = threading.Condition(self._state_lock)
         self._active_io = 0
+        # Serialises copy_range calls with respect to each other.  Block
+        # writes/backfill do not take this lock: they are excluded by the
+        # per-stripe locks instead.
+        self._copy_lock = threading.Lock()
+        self._recover_unfinished_copy()
+
+    # -- crash recovery for an unfinished copy ----------------------------
+    def _recover_unfinished_copy(self) -> dict | None:
+        """Revert a copy whose commit transaction never landed.
+
+        The intent (with a pre-image of the target blocks that were landed
+        before the copy) is committed *before* the first destination byte, so
+        it is present exactly when the copy never committed as a whole.  The
+        target range is put back to its pre-copy bytes and the intent is
+        dropped.  A crash before the intent existed changed nothing; a crash
+        after the commit left no intent.
+        """
+
+        intent = self.store.read_copy_intent()
+        if intent is None:
+            return None
+        start = int(intent["dst_block"])
+        count = int(intent["count"])
+        log.warning(
+            "reverting a copy that did not commit: target blocks %s..%s",
+            start,
+            start + count - 1,
+        )
+        with self._tracked_io():
+            with self._locked_blocks(list(range(start, start + count))):
+                self._revert_copy(intent)
+        return intent
 
     # -- sizing -----------------------------------------------------------
     @staticmethod
@@ -188,6 +248,29 @@ class RestoreEngine:
 
     def _stripe(self, block_id: int) -> threading.Lock:
         return self._stripes[block_id % _STRIPES]
+
+    def _stripes_for(self, block_ids) -> list[tuple[int, threading.Lock]]:
+        """Distinct stripe locks for ``block_ids``, ordered by index."""
+
+        return sorted({b % _STRIPES: self._stripes[b % _STRIPES] for b in block_ids}.items())
+
+    @contextmanager
+    def _locked_blocks(self, block_ids):
+        """Hold the stripe locks of ``block_ids`` in a deterministic order.
+
+        Ordering by stripe index makes deadlock impossible between concurrent
+        copies: two copies that share a stripe always take it in the same
+        position.
+        """
+
+        ordered = [lock for _, lock in self._stripes_for(block_ids)]
+        for lock in ordered:
+            lock.acquire()
+        try:
+            yield
+        finally:
+            for lock in reversed(ordered):
+                lock.release()
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -250,6 +333,156 @@ class RestoreEngine:
                 with self._state_lock:
                     self._claims.pop(block_id, None)
 
+    # -- in-range copy ----------------------------------------------------
+    def copy_range(self, src_block: int, dst_block: int, count: int) -> dict:
+        """Copy ``count`` whole blocks from ``src_block`` to ``dst_block``.
+
+        Returns a summary dict.  Raises ``CopySourceNotLanded`` (with the
+        missing block numbers) when any source block has not landed; nothing
+        is written in that case.
+        """
+
+        self._check_copy_params(src_block, dst_block, count)
+        with self._tracked_io():
+            with self._copy_lock:
+                src_blocks = list(range(src_block, src_block + count))
+                dst_blocks = list(range(dst_block, dst_block + count))
+                with self._locked_blocks(src_blocks + dst_blocks):
+                    missing = [b for b in src_blocks if not self.store.is_landed(b)]
+                    if missing:
+                        # Nothing has been touched and no intent exists.
+                        raise CopySourceNotLanded(missing)
+                    # Snapshot inside the lock: every destination block
+                    # receives the pre-copy bytes, including overlap regions.
+                    payload = [self.disk.read_block(b) for b in src_blocks]
+                    intent = self._write_copy_intent(src_block, dst_block, dst_blocks, count)
+                    committed = False
+                    try:
+                        with self._state_lock:
+                            for block_id in dst_blocks:
+                                self._claims.pop(block_id, None)
+                        self.disk.write_blocks(dst_block, b"".join(payload))
+                        self.store.begin_immediate()
+                        try:
+                            for block_id in dst_blocks:
+                                self.store.mark_landed(block_id, "copy")
+                            self.store.clear_copy_intent()
+                            self.store.commit()
+                        except BaseException:
+                            self.store.rollback()
+                            raise
+                        committed = True
+                    except BaseException as exc:
+                        if committed:
+                            # Only reachable if something raised after COMMIT
+                            # returned; the target must stay committed.
+                            raise
+                        log.error(
+                            "copy %s->%s was not committed; leaving target as it was: %s",
+                            src_block,
+                            dst_block,
+                            exc,
+                        )
+                        self._revert_copy(intent)
+                        raise
+        return {
+            "source_block": src_block,
+            "target_block": dst_block,
+            "count": count,
+            "copied_bytes": count * self.block_size,
+            "source_blocks": [src_blocks[0], src_blocks[-1]],
+            "target_blocks": [dst_blocks[0], dst_blocks[-1]],
+        }
+
+    def _write_copy_intent(
+        self, src_block: int, dst_block: int, dst_blocks: list[int], count: int
+    ) -> dict:
+        """Persist the copy intent with a pre-image of the target range.
+
+        Called under the target stripe locks, after the source was validated
+        and snapshotted, before any target byte is written.  ``pre_image``
+        holds only blocks that were landed before the copy: those are the ones
+        whose disk bytes are authoritative and would be destroyed by a partial
+        write.  A target block that was not landed has no authoritative disk
+        bytes at all (reads go to the backup), so it needs no pre-image.
+        """
+
+        landed_before = [b for b in dst_blocks if self.store.is_landed(b)]
+        with self._state_lock:
+            if self.store.read_copy_intent() is not None:
+                # Only possible if an earlier revert failed (a disk error) or
+                # another writer left one behind.  Do not overwrite the only
+                # record of the pre-image that belongs to those target bytes.
+                raise RestorationError(
+                    "an earlier copy is still pending recovery; restart the "
+                    "service before copying again"
+                )
+            generation = self._claim_seq
+            self._claim_seq += 1
+        intent = {
+            "src_block": src_block,
+            "dst_block": dst_block,
+            "count": count,
+            "generation": generation,
+            "started_at": _utcnow(),
+            "pre_image": {str(b): self.disk.read_block(b).hex() for b in landed_before},
+        }
+        self.store.write_copy_intent(intent)
+        return intent
+
+    def _check_copy_params(self, src_block: int, dst_block: int, count: int) -> None:
+        if count <= 0:
+            raise ValueError("count must be at least 1 block")
+        if count > MAX_COPY_BLOCKS:
+            raise ValueError(
+                f"count {count} exceeds the per-call limit of {MAX_COPY_BLOCKS} blocks"
+            )
+        self._check_block(src_block)
+        self._check_block(dst_block)
+        self._check_block(src_block + count - 1)
+        self._check_block(dst_block + count - 1)
+
+    def _revert_copy(self, intent: dict) -> None:
+        """Put a not-committed target range back and drop the intent.
+
+        Only blocks that were landed before the copy are rewritten from the
+        pre-image.  Target blocks that were not landed before are left alone:
+        their disk bytes are not authoritative and reads use the backup, so
+        their pre-copy state is preserved without touching them.  The intent
+        is cleared only after the reversion is durable, so a crash here just
+        repeats the same reversion at the next start.
+        """
+
+        dst_block = int(intent["dst_block"])
+        count = int(intent["count"])
+        pre_image = {
+            int(k): bytes.fromhex(v) for k, v in (intent.get("pre_image") or {}).items()
+        }
+        try:
+            for block_id, data in pre_image.items():
+                self.disk.write_block(block_id, data)
+            self.store.begin_immediate()
+            try:
+                for block_id in pre_image:
+                    # Re-land a block that was overwritten before it ever
+                    # landed.  A block already landed before the copy keeps its
+                    # original record: the bytes were put back, its landing
+                    # provenance did not change.
+                    if not self.store.is_landed(block_id):
+                        self.store.mark_landed(block_id, "copy-rollback")
+                self.store.clear_copy_intent()
+                self.store.commit()
+            except BaseException:
+                self.store.rollback()
+                raise
+        except Exception:
+            log.exception(
+                "could not revert copy target %s..%s; it remains pending and "
+                "will be reverted at the next start",
+                dst_block,
+                dst_block + count - 1,
+            )
+
     # -- status -----------------------------------------------------------
     def status(self) -> dict:
         landed = self.store.count_landed()
@@ -264,6 +497,7 @@ class RestoreEngine:
             "backup": self.backup.availability(),
             "backfill": self.backfill_status(),
             "faults_enabled": self.settings.enable_faults,
+            "copy_max_blocks": MAX_COPY_BLOCKS,
         }
 
     def backfill_status(self) -> dict:
@@ -362,6 +596,11 @@ class RestoreEngine:
                 return None
             if block_id in self._claims:
                 return None
+            # Leave a block alone while a copy's intent is on disk: the copy
+            # already checked it and is holding the destination stripe locks
+            # until it commits or reverts.  Skipping only costs this pass.
+            if self.store.read_copy_intent() is not None:
+                return None
             self._claim_seq += 1
             self._claims[block_id] = self._claim_seq
             return self._claim_seq
@@ -395,9 +634,11 @@ class RestoreEngine:
         try:
             with self._tracked_io():
                 with self._stripe(block_id):
-                    # Late-arrival guard: a client write since the claim
-                    # started clears the claim and wins; the backup bytes are
-                    # discarded.
+                    # A copy of a range containing this block may have started
+                    # after we claimed it.  The copy holds this stripe lock for
+                    # its whole commit (or revert) and invalidates the claim,
+                    # so re-checking the token covers both a client write and
+                    # a copy.
                     if self._closed or not self._still_claimed(block_id, token):
                         return "stale"
                     if self.store.is_landed(block_id):

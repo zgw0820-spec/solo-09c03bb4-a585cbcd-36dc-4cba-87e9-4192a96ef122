@@ -24,6 +24,20 @@ class BackupUnavailable(RestorationError):
     """
 
 
+class CopySourceNotLanded(RestorationError):
+    """One or more blocks in a copy's source range are not on the disk yet.
+
+    The whole copy is refused and the target range is left untouched.  The
+    missing block numbers are carried so the caller can wait for the backfill
+    (or write them) and retry.
+    """
+
+    def __init__(self, missing_blocks: list[int]) -> None:
+        self.missing_blocks = sorted(int(b) for b in missing_blocks)
+        listed = ", ".join(str(b) for b in self.missing_blocks)
+        super().__init__(f"copy source block(s) not landed: {listed}")
+
+
 class BackfillAlreadyRunning(RestorationError):
     """A background backfill is already active."""
 
