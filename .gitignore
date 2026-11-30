@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+seed/backup.img
+seed/backup.img.tmp
+*.db
+*.db-wal
+*.db-shm
+*.img

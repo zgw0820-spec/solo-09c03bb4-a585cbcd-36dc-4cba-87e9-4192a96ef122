@@ -1,0 +1,57 @@
+services:
+  # Creates the read-only backup image once, then exits. The restore service
+  # does not require it to exist at boot: until it appears, the API reports the
+  # backup as unavailable and the backfill worker waits for it.
+  seed:
+    build: .
+    image: restore-disk:local
+    entrypoint: ["python", "-m", "app.seed", "--path", "/seed/backup.img"]
+    environment:
+      SEED_BLOCKS: "64"
+    volumes:
+      - ./seed:/seed
+    restart: "no"
+
+  restore-disk:
+    build: .
+    image: restore-disk:local
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    ports:
+      - "8000:8000"
+    environment:
+      STATE_DIR: /state
+      DISK_PATH: /state/disk.img
+      DB_PATH: /state/state.db
+      BACKUP_PATH: /seed/backup.img
+      # 64 blocks x 4 KiB = 256 KiB, same length as the seeded backup.
+      DISK_SIZE_BYTES: "262144"
+      # Enables POST /v1/faults so the demo can simulate a slow backup read and
+      # a backup going offline without touching the host filesystem.
+      ENABLE_FAULTS: "true"
+      BACKFILL_AUTO_RESUME: "true"
+      BACKFILL_RETRY_SECONDS: "1"
+      LOG_LEVEL: INFO
+    volumes:
+      # Restore disk + SQLite state survive `docker compose restart`.
+      - restore-state:/state
+      # Read-only at the container level: the service opens the image O_RDONLY
+      # and never writes to it. The host still owns ./seed, so removing the
+      # image on the host is what simulates a lost backup.
+      - ./seed:/seed:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/v1/healthz', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  restore-state:
